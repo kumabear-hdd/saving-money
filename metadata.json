@@ -1,0 +1,6 @@
+{
+  "name": "SavingMoney",
+  "description": "Aplikasi manajemen keuangan pribadi dan pelacak tabungan wishlist dengan enkripsi data transaksi.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
