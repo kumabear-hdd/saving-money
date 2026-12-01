@@ -64,8 +64,31 @@ export function TransactionModal({
   onAdjust,
 }: TransactionModalProps) {
   const activeGoals = wishlist.filter((g) => g.status === 'active');
+  const getDefaultGoalId = (targetMode: TransactionModalMode, preferredGoalId?: string) => {
+    if (preferredGoalId && activeGoals.some((g) => g.id === preferredGoalId)) {
+      return preferredGoalId;
+    }
+    if (targetMode === 'deposit') {
+      return (
+        activeGoals.find((g) => g.savedAmount < g.targetPrice)?.id ||
+        activeGoals[0]?.id ||
+        ''
+      );
+    }
+    if (targetMode === 'withdraw') {
+      return (
+        activeGoals.find((g) => g.savedAmount > 0)?.id ||
+        activeGoals[0]?.id ||
+        ''
+      );
+    }
+    return activeGoals[0]?.id || '';
+  };
+
   const [mode, setMode] = useState<TransactionModalMode>(initialMode);
-  const [goalId, setGoalId] = useState<string>(initialGoalId || activeGoals[0]?.id || '');
+  const [goalId, setGoalId] = useState<string>(() =>
+    getDefaultGoalId(initialMode, initialGoalId)
+  );
   const [rawAmount, setRawAmount] = useState('');
   const [incomeCategory, setIncomeCategory] = useState<IncomeCategory>('Gaji');
   const [adjustDirection, setAdjustDirection] = useState<'add' | 'subtract'>('subtract');
@@ -75,7 +98,7 @@ export function TransactionModal({
   useEffect(() => {
     if (!isOpen) return;
     setMode(initialMode);
-    setGoalId(initialGoalId || activeGoals[0]?.id || '');
+    setGoalId(getDefaultGoalId(initialMode, initialGoalId));
     setRawAmount('');
     setDescription('');
     setError(null);

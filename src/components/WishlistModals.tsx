@@ -31,6 +31,36 @@ const PRESET_GALLERY = [
   { label: 'Laptop', url: PRESET_WISHLIST_IMAGES.laptop },
 ];
 
+const MAX_INLINE_COMPRESS_THRESHOLD = 350 * 1024;
+
+async function optimizeImageDataUrl(dataUrl: string): Promise<string> {
+  if (dataUrl.length <= MAX_INLINE_COMPRESS_THRESHOLD || typeof document === 'undefined') {
+    return dataUrl;
+  }
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      const maxDim = 960;
+      const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
+      const width = Math.max(1, Math.round(img.width * scale));
+      const height = Math.max(1, Math.round(img.height * scale));
+      const canvas = document.createElement('canvas');
+      canvas.width = width;
+      canvas.height = height;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) {
+        resolve(dataUrl);
+        return;
+      }
+      ctx.drawImage(img, 0, 0, width, height);
+      const compressed = canvas.toDataURL('image/jpeg', 0.82);
+      resolve(compressed.length < dataUrl.length ? compressed : dataUrl);
+    };
+    img.onerror = () => resolve(dataUrl);
+    img.src = dataUrl;
+  });
+}
+
 export function WishlistFormModal({
   isOpen,
   editingGoal,
@@ -61,32 +91,37 @@ export function WishlistFormModal({
   if (!isOpen) return null;
 
   const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
+    const inputEl = e.target;
+    const file = inputEl.files?.[0];
     if (!file) return;
     setError(null);
 
     if (!['image/jpeg', 'image/png', 'image/webp'].includes(file.type)) {
       setError('Format gambar harus JPEG, PNG, atau WebP.');
+      inputEl.value = '';
       return;
     }
     if (file.size > 2.5 * 1024 * 1024) {
       setError('Ukuran gambar maksimal adalah 2,5 MB.');
+      inputEl.value = '';
       return;
     }
 
     setIsUploading(true);
     try {
-      const dataUrl = await new Promise<string>((resolve, reject) => {
+      const rawDataUrl = await new Promise<string>((resolve, reject) => {
         const reader = new FileReader();
         reader.onload = () => resolve(String(reader.result));
         reader.onerror = () => reject(new Error('Gagal membaca file gambar.'));
         reader.readAsDataURL(file);
       });
-      const res = await api.uploadImage(dataUrl);
+      const optimizedDataUrl = await optimizeImageDataUrl(rawDataUrl);
+      const res = await api.uploadImage(optimizedDataUrl);
       setImageUrl(res.imageUrl);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Gagal mengunggah gambar.');
     } finally {
+      inputEl.value = '';
       setIsUploading(false);
     }
   };

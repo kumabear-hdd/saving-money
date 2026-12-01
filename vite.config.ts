@@ -22,6 +22,7 @@ export default defineConfig(() => {
           theme_color: '#059669',
           background_color: '#f8fafc',
           display: 'standalone',
+          lang: 'id',
           start_url: '/',
           scope: '/',
           icons: [
@@ -106,6 +107,24 @@ export default defineConfig(() => {
     resolve: {
       alias: {
         '@': path.resolve(import.meta.dirname, '.'),
+      },
+    },
+    build: {
+      rolldownOptions: {
+        output: {
+          codeSplitting: {
+            groups: [
+              {
+                name: 'vendor-react',
+                test: /node_modules[\\/](react|react-dom|scheduler)[\\/]/,
+              },
+              {
+                name: 'vendor-icons',
+                test: /node_modules[\\/]lucide-react[\\/]/,
+              },
+            ],
+          },
+        },
       },
     },
     server: {

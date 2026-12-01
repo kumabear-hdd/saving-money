@@ -4,6 +4,7 @@ import {
   IncomeCategory,
   WishlistItem,
 } from './finance';
+import { LocalEncryptedVault } from './localVault';
 
 export interface VaultSecurityMeta {
   algorithm: 'AES-256-GCM';
@@ -30,13 +31,50 @@ export interface StatusResponse {
 
 class ApiClient {
   private sessionToken: string | null = null;
+  private mode: 'unknown' | 'server' | 'local' = 'unknown';
+  private detectPromise: Promise<'server' | 'local'> | null = null;
+  private initialStatusCache: StatusResponse | null = null;
+  private readonly localVault = new LocalEncryptedVault();
 
   setToken(token: string | null): void {
     this.sessionToken = token;
+    if (token === null) {
+      this.localVault.lock();
+    }
   }
 
   hasToken(): boolean {
     return Boolean(this.sessionToken);
+  }
+
+  private async detectBackend(): Promise<'server' | 'local'> {
+    if (this.mode !== 'unknown') {
+      return this.mode;
+    }
+    if (this.detectPromise) {
+      return this.detectPromise;
+    }
+    this.detectPromise = (async () => {
+      try {
+        const res = await fetch('/api/status', { method: 'GET' });
+        const contentType = res.headers.get('content-type') || '';
+        if (res.ok && contentType.includes('application/json')) {
+          const statusPayload = (await res.json()) as StatusResponse;
+          if (typeof statusPayload?.initialized === 'boolean') {
+            this.initialStatusCache = statusPayload;
+            this.mode = 'server';
+            return 'server';
+          }
+        }
+      } catch {
+        // Network/offline/static host without API -> use encrypted local vault
+      } finally {
+        this.detectPromise = null;
+      }
+      this.mode = 'local';
+      return 'local';
+    })();
+    return this.detectPromise;
   }
 
   private async request<T>(url: string, options: RequestInit = {}): Promise<T> {
@@ -48,14 +86,26 @@ class ApiClient {
       headers.set('Authorization', `Bearer ${this.sessionToken}`);
     }
 
-    const res = await fetch(url, {
-      ...options,
-      headers,
-    });
+    let res: Response;
+    try {
+      res = await fetch(url, {
+        ...options,
+        headers,
+      });
+    } catch {
+      throw new Error('Koneksi ke server terputus. Periksa jaringan Anda lalu coba lagi.');
+    }
+
+    const contentType = res.headers.get('content-type') || '';
+    if (!contentType.includes('application/json')) {
+      const err = new Error('Backend API tidak tersedia.') as Error & { code?: string };
+      err.code = 'API_UNAVAILABLE';
+      throw err;
+    }
 
     const payload = await res.json().catch(() => ({}));
     if (!res.ok) {
-      const error = new Error(payload.error || 'Terjadi kesalahan saat menghubungi server.');
+      const error = new Error(payload.error || 'Terjadi kesalahan saat memproses permintaan.');
       (error as Error & { code?: string; status?: number }).code = payload.code;
       (error as Error & { code?: string; status?: number }).status = res.status;
       throw error;
@@ -64,20 +114,60 @@ class ApiClient {
     return payload as T;
   }
 
-  getStatus(): Promise<StatusResponse> {
+  private async withMode<T>(
+    serverFn: () => Promise<T>,
+    localFn: () => Promise<T>
+  ): Promise<T> {
+    const backend = await this.detectBackend();
+    if (backend === 'local') {
+      return localFn();
+    }
+    try {
+      return await serverFn();
+    } catch (err) {
+      const code = (err as Error & { code?: string }).code;
+      if (code === 'API_UNAVAILABLE') {
+        this.mode = 'local';
+        return localFn();
+      }
+      throw err;
+    }
+  }
+
+  async getStatus(): Promise<StatusResponse> {
+    const backend = await this.detectBackend();
+    if (backend === 'local') {
+      return this.localVault.getStatus();
+    }
+    if (this.initialStatusCache) {
+      const cached = this.initialStatusCache;
+      this.initialStatusCache = null;
+      return cached;
+    }
     return this.request<StatusResponse>('/api/status');
   }
 
   async unlock(pin: string): Promise<void> {
-    const res = await this.request<{ token: string }>('/api/auth/unlock', {
-      method: 'POST',
-      body: JSON.stringify({ pin }),
-    });
-    this.sessionToken = res.token;
+    await this.withMode(
+      async () => {
+        const res = await this.request<{ token: string }>('/api/auth/unlock', {
+          method: 'POST',
+          body: JSON.stringify({ pin }),
+        });
+        this.sessionToken = res.token;
+      },
+      async () => {
+        await this.localVault.unlock(pin);
+        this.sessionToken = 'local-unlocked';
+      }
+    );
   }
 
   getState(): Promise<StateResponse> {
-    return this.request<StateResponse>('/api/state');
+    return this.withMode(
+      () => this.request<StateResponse>('/api/state'),
+      () => this.localVault.getState()
+    );
   }
 
   async initialize(params: {
@@ -86,14 +176,25 @@ class ApiClient {
     pin?: string;
     seedDemo?: boolean;
   }): Promise<StateResponse> {
-    const res = await this.request<StateResponse>('/api/initialize', {
-      method: 'POST',
-      body: JSON.stringify(params),
-    });
-    if (res.token) {
-      this.sessionToken = res.token;
-    }
-    return res;
+    return this.withMode(
+      async () => {
+        const res = await this.request<StateResponse>('/api/initialize', {
+          method: 'POST',
+          body: JSON.stringify(params),
+        });
+        if (res.token) {
+          this.sessionToken = res.token;
+        }
+        return res;
+      },
+      async () => {
+        const res = await this.localVault.initialize(params);
+        if (res.token) {
+          this.sessionToken = res.token;
+        }
+        return res;
+      }
+    );
   }
 
   createWishlistGoal(params: {
@@ -101,10 +202,14 @@ class ApiClient {
     targetPrice: number;
     imageUrl?: string;
   }): Promise<StateResponse & { goal: WishlistItem }> {
-    return this.request('/api/wishlist', {
-      method: 'POST',
-      body: JSON.stringify(params),
-    });
+    return this.withMode(
+      () =>
+        this.request('/api/wishlist', {
+          method: 'POST',
+          body: JSON.stringify(params),
+        }),
+      () => this.localVault.createWishlistGoal(params)
+    );
   }
 
   updateWishlistGoal(
@@ -115,20 +220,28 @@ class ApiClient {
       imageUrl?: string | null;
     }
   ): Promise<StateResponse & { goal: WishlistItem }> {
-    return this.request(`/api/wishlist/${encodeURIComponent(goalId)}`, {
-      method: 'PATCH',
-      body: JSON.stringify(params),
-    });
+    return this.withMode(
+      () =>
+        this.request(`/api/wishlist/${encodeURIComponent(goalId)}`, {
+          method: 'PATCH',
+          body: JSON.stringify(params),
+        }),
+      () => this.localVault.updateWishlistGoal(goalId, params)
+    );
   }
 
   deleteWishlistGoal(
     goalId: string,
     idempotencyKey: string
   ): Promise<StateResponse & { refundedAmount: number }> {
-    return this.request(`/api/wishlist/${encodeURIComponent(goalId)}`, {
-      method: 'DELETE',
-      body: JSON.stringify({ idempotencyKey }),
-    });
+    return this.withMode(
+      () =>
+        this.request(`/api/wishlist/${encodeURIComponent(goalId)}`, {
+          method: 'DELETE',
+          body: JSON.stringify({ idempotencyKey }),
+        }),
+      () => this.localVault.deleteWishlistGoal(goalId, idempotencyKey)
+    );
   }
 
   addIncome(params: {
@@ -137,10 +250,14 @@ class ApiClient {
     description?: string;
     idempotencyKey: string;
   }): Promise<StateResponse> {
-    return this.request('/api/transactions/income', {
-      method: 'POST',
-      body: JSON.stringify(params),
-    });
+    return this.withMode(
+      () =>
+        this.request('/api/transactions/income', {
+          method: 'POST',
+          body: JSON.stringify(params),
+        }),
+      () => this.localVault.addIncome(params)
+    );
   }
 
   depositToGoal(params: {
@@ -149,10 +266,14 @@ class ApiClient {
     description?: string;
     idempotencyKey: string;
   }): Promise<StateResponse & { goal: WishlistItem; justAchieved: boolean }> {
-    return this.request('/api/transactions/deposit', {
-      method: 'POST',
-      body: JSON.stringify(params),
-    });
+    return this.withMode(
+      () =>
+        this.request('/api/transactions/deposit', {
+          method: 'POST',
+          body: JSON.stringify(params),
+        }),
+      () => this.localVault.depositToGoal(params)
+    );
   }
 
   withdrawFromGoal(params: {
@@ -161,10 +282,14 @@ class ApiClient {
     description?: string;
     idempotencyKey: string;
   }): Promise<StateResponse & { goal: WishlistItem }> {
-    return this.request('/api/transactions/withdraw', {
-      method: 'POST',
-      body: JSON.stringify(params),
-    });
+    return this.withMode(
+      () =>
+        this.request('/api/transactions/withdraw', {
+          method: 'POST',
+          body: JSON.stringify(params),
+        }),
+      () => this.localVault.withdrawFromGoal(params)
+    );
   }
 
   purchaseGoal(params: {
@@ -172,10 +297,14 @@ class ApiClient {
     description?: string;
     idempotencyKey: string;
   }): Promise<StateResponse & { goal: WishlistItem }> {
-    return this.request('/api/transactions/purchase', {
-      method: 'POST',
-      body: JSON.stringify(params),
-    });
+    return this.withMode(
+      () =>
+        this.request('/api/transactions/purchase', {
+          method: 'POST',
+          body: JSON.stringify(params),
+        }),
+      () => this.localVault.purchaseGoal(params)
+    );
   }
 
   adjustBalance(params: {
@@ -184,10 +313,14 @@ class ApiClient {
     description?: string;
     idempotencyKey: string;
   }): Promise<StateResponse> {
-    return this.request('/api/transactions/adjust', {
-      method: 'POST',
-      body: JSON.stringify(params),
-    });
+    return this.withMode(
+      () =>
+        this.request('/api/transactions/adjust', {
+          method: 'POST',
+          body: JSON.stringify(params),
+        }),
+      () => this.localVault.adjustBalance(params)
+    );
   }
 
   async setSecurityPin(params: {
@@ -195,35 +328,67 @@ class ApiClient {
     pin?: string;
     currentPin?: string;
   }): Promise<{ meta: VaultSecurityMeta }> {
-    const res = await this.request<{ meta: VaultSecurityMeta; token?: string }>('/api/security/pin', {
-      method: 'POST',
-      body: JSON.stringify(params),
-    });
-    if (res.token) {
-      this.sessionToken = res.token;
-    } else if (params.action === 'disable') {
-      this.sessionToken = null;
-    }
-    return { meta: res.meta };
+    return this.withMode(
+      async () => {
+        const res = await this.request<{ meta: VaultSecurityMeta; token?: string }>(
+          '/api/security/pin',
+          {
+            method: 'POST',
+            body: JSON.stringify(params),
+          }
+        );
+        if (res.token) {
+          this.sessionToken = res.token;
+        } else if (params.action === 'disable') {
+          this.sessionToken = null;
+        }
+        return { meta: res.meta };
+      },
+      async () => {
+        const res = await this.localVault.setSecurityPin(params);
+        if (params.action === 'set') {
+          this.sessionToken = 'local-unlocked';
+        } else {
+          this.sessionToken = null;
+        }
+        return res;
+      }
+    );
   }
 
   uploadImage(dataUrl: string): Promise<{ imageUrl: string }> {
-    return this.request('/api/upload', {
-      method: 'POST',
-      body: JSON.stringify({ dataUrl }),
-    });
+    return this.withMode(
+      () =>
+        this.request('/api/upload', {
+          method: 'POST',
+          body: JSON.stringify({ dataUrl }),
+        }),
+      () => this.localVault.uploadImage(dataUrl)
+    );
   }
 
   exportBackup(): Promise<unknown> {
-    return this.request('/api/export');
+    return this.withMode(
+      () => this.request('/api/export'),
+      () => this.localVault.exportBackup()
+    );
   }
 
   async resetVault(): Promise<StateResponse> {
-    const res = await this.request<StateResponse>('/api/reset', {
-      method: 'POST',
-    });
-    this.sessionToken = null;
-    return res;
+    return this.withMode(
+      async () => {
+        const res = await this.request<StateResponse>('/api/reset', {
+          method: 'POST',
+        });
+        this.sessionToken = null;
+        return res;
+      },
+      async () => {
+        const res = await this.localVault.resetVault();
+        this.sessionToken = null;
+        return res;
+      }
+    );
   }
 }
 

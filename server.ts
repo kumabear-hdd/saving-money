@@ -479,6 +479,27 @@ app.post('/api/reset', requireVaultSession, async (_req, res) => {
   }
 });
 
+app.use('/api', (_req, res) => {
+  res.status(404).json({ error: 'Endpoint API tidak ditemukan.' });
+});
+
+app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
+  if (req.path.startsWith('/api')) {
+    const type = (err as { type?: string })?.type;
+    if (type === 'entity.too.large') {
+      res.status(413).json({ error: 'Ukuran data atau gambar melebihi batas maksimal (4 MB).' });
+      return;
+    }
+    if (type === 'entity.parse.failed') {
+      res.status(400).json({ error: 'Format payload JSON tidak valid.' });
+      return;
+    }
+    handleApiError(err, res);
+    return;
+  }
+  next(err);
+});
+
 async function startServer() {
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');

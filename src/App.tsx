@@ -154,6 +154,20 @@ export default function App() {
     }
   };
 
+  const handleVaultLockError = useCallback((err: unknown): boolean => {
+    const code = (err as Error & { code?: string })?.code;
+    if (code === 'VAULT_LOCKED') {
+      api.setToken(null);
+      setTxModalOpen(false);
+      setWishlistModalOpen(false);
+      setDetailGoalId(null);
+      setLockError(err instanceof Error ? err.message : 'Sesi terkunci. Silakan masukkan PIN keamanan.');
+      setIsLocked(true);
+      return true;
+    }
+    return false;
+  }, []);
+
   const handleSaveGoal = async (params: {
     goalId?: string;
     name: string;
@@ -187,6 +201,9 @@ export default function App() {
           message: `${res.goal.name} (${formatIDR(res.goal.targetPrice)}) siap ditabung.`,
         });
       }
+    } catch (err) {
+      handleVaultLockError(err);
+      throw err;
     } finally {
       setIsSubmitting(false);
     }
@@ -206,11 +223,13 @@ export default function App() {
             : `${goal.name} dihapus dari wishlist.`,
       });
     } catch (err) {
-      pushNotice({
-        type: 'error',
-        title: 'Gagal Menghapus Target',
-        message: err instanceof Error ? err.message : 'Terjadi kesalahan.',
-      });
+      if (!handleVaultLockError(err)) {
+        pushNotice({
+          type: 'error',
+          title: 'Gagal Menghapus Target',
+          message: err instanceof Error ? err.message : 'Terjadi kesalahan.',
+        });
+      }
     } finally {
       setIsSubmitting(false);
     }
@@ -233,6 +252,9 @@ export default function App() {
         title: 'Pemasukan Dicatat',
         message: `+${formatIDR(params.amount)} (${params.incomeCategory}) ditambahkan ke saldo tersedia.`,
       });
+    } catch (err) {
+      handleVaultLockError(err);
+      throw err;
     } finally {
       setIsSubmitting(false);
     }
@@ -263,6 +285,9 @@ export default function App() {
           message: `${formatIDR(params.amount)} dialokasikan ke ${res.goal.name}.`,
         });
       }
+    } catch (err) {
+      handleVaultLockError(err);
+      throw err;
     } finally {
       setIsSubmitting(false);
     }
@@ -285,6 +310,9 @@ export default function App() {
         title: 'Penarikan Berhasil',
         message: `${formatIDR(params.amount)} dikembalikan dari ${res.goal.name} ke saldo tersedia.`,
       });
+    } catch (err) {
+      handleVaultLockError(err);
+      throw err;
     } finally {
       setIsSubmitting(false);
     }
@@ -305,11 +333,13 @@ export default function App() {
         message: `Selamat! Pembelian ${res.goal.name} sebesar ${formatIDR(res.goal.savedAmount)} telah dicatat.`,
       });
     } catch (err) {
-      pushNotice({
-        type: 'error',
-        title: 'Gagal Memproses Pembelian',
-        message: err instanceof Error ? err.message : 'Terjadi kesalahan.',
-      });
+      if (!handleVaultLockError(err)) {
+        pushNotice({
+          type: 'error',
+          title: 'Gagal Memproses Pembelian',
+          message: err instanceof Error ? err.message : 'Terjadi kesalahan.',
+        });
+      }
     } finally {
       setIsSubmitting(false);
     }
@@ -332,6 +362,9 @@ export default function App() {
         title: 'Saldo Disesuaikan',
         message: `Penyesuaian saldo ${params.direction === 'add' ? '+' : '-'}${formatIDR(params.amount)} berhasil disimpan.`,
       });
+    } catch (err) {
+      handleVaultLockError(err);
+      throw err;
     } finally {
       setIsSubmitting(false);
     }
@@ -342,20 +375,26 @@ export default function App() {
     pin?: string;
     currentPin?: string;
   }) => {
-    const res = await api.setSecurityPin(params);
-    setMeta(res.meta);
-    pushNotice({
-      type: 'success',
-      title: params.action === 'set' ? 'PIN Keamanan Diperbarui' : 'PIN Dinonaktifkan',
-      message:
-        params.action === 'set'
-          ? 'Brankas SavingMoney Anda kini dilindungi PIN.'
-          : 'Kunci PIN telah dinonaktifkan.',
-    });
+    try {
+      const res = await api.setSecurityPin(params);
+      setMeta(res.meta);
+      pushNotice({
+        type: 'success',
+        title: params.action === 'set' ? 'PIN Keamanan Diperbarui' : 'PIN Dinonaktifkan',
+        message:
+          params.action === 'set'
+            ? 'Brankas SavingMoney Anda kini dilindungi PIN.'
+            : 'Kunci PIN telah dinonaktifkan.',
+      });
+    } catch (err) {
+      handleVaultLockError(err);
+      throw err;
+    }
   };
 
   const handleLockVault = () => {
     api.setToken(null);
+    setLockError(null);
     setIsLocked(true);
   };
 
@@ -375,23 +414,39 @@ export default function App() {
         message: 'Salinan data transaksi berhasil diekspor.',
       });
     } catch (err) {
-      pushNotice({
-        type: 'error',
-        title: 'Ekspor Gagal',
-        message: err instanceof Error ? err.message : 'Gagal mengekspor backup.',
-      });
+      if (!handleVaultLockError(err)) {
+        pushNotice({
+          type: 'error',
+          title: 'Ekspor Gagal',
+          message: err instanceof Error ? err.message : 'Gagal mengekspor backup.',
+        });
+      }
     }
   };
 
   const handleResetVault = async () => {
-    const res = await api.resetVault();
-    applyServerSnapshot(res);
-    setActiveTab('dashboard');
-    pushNotice({
-      type: 'success',
-      title: 'Brankas Direset',
-      message: 'Silakan atur saldo awal Anda kembali.',
-    });
+    setIsSubmitting(true);
+    try {
+      const res = await api.resetVault();
+      applyServerSnapshot(res);
+      setLockError(null);
+      setActiveTab('dashboard');
+      pushNotice({
+        type: 'success',
+        title: 'Brankas Direset',
+        message: 'Silakan atur saldo awal Anda kembali.',
+      });
+    } catch (err) {
+      if (!handleVaultLockError(err)) {
+        pushNotice({
+          type: 'error',
+          title: 'Reset Brankas Gagal',
+          message: err instanceof Error ? err.message : 'Gagal mengatur ulang brankas.',
+        });
+      }
+    } finally {
+      setIsSubmitting(false);
+    }
   };
 
   const openTxModal = (mode: TransactionModalMode, goalId?: string) => {
